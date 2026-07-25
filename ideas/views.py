@@ -1,9 +1,13 @@
 from django.http import JsonResponse
+from django.template.defaultfilters import title
 from django.views.decorators.csrf import csrf_exempt
 from users.decorators import jwt_required,role_required
 from users.models import User
 from .models import Idea
 from .services import create_idea
+from Transaction_Log_Base.services import AuditLogger
+from Transaction_Log_Base.models import EventType
+from django.core.paginator import Paginator
 import json
 from .services import (
     submit_idea as submit_idea_service,
@@ -16,6 +20,7 @@ from .services import (
 
 @csrf_exempt
 @jwt_required
+@role_required(["Admin", "Product Manager"])
 def create_new_idea(request):
     if request.method != "POST":
         return JsonResponse({"error": "POST method required"}, status=405)
@@ -42,6 +47,17 @@ def create_new_idea(request):
             title=title,
             description=description
         )
+        event_type = EventType.objects.get(name="IDEA_CREATED")
+
+        AuditLogger.log(
+            request=request,
+            user=user,
+            event_type=event_type,
+            message=f"Idea '{idea.title}' created.",
+            entity_type="Idea",
+            entity_id=idea.id,
+            entity_name=idea.title,
+        )
         return JsonResponse({
             "message": "Idea created successfully",
             "idea_id": str(idea.id),
@@ -63,19 +79,50 @@ def list_ideas(request):
             {"error": "GET method required"},
             status=405
         )
-    ideas = Idea.objects.select_related("creator")
+
+    page = request.GET.get("page", 1)
+    page_size = request.GET.get("page_size", 10)
+
+    try:
+        page_size = int(page_size)
+    except ValueError:
+        page_size = 10
+
+    ideas = Idea.objects.select_related("creator").order_by("-created_at")
+
+    paginator = Paginator(ideas, page_size)
+
+    try:
+        page_obj = paginator.page(page)
+    except:
+        return JsonResponse(
+            {"error": "Invalid page number"},
+            status=400
+        )
+
     data = []
-    for idea in ideas:
-        data.append({"id": str(idea.id),
+
+    for idea in page_obj:
+        data.append({
+            "id": str(idea.id),
             "title": idea.title,
             "description": idea.description,
             "status": idea.status,
             "priority": idea.priority,
             "likes": idea.likes,
             "dislikes": idea.dislikes,
-            "creator": idea.creator.username
+            "creator": idea.creator.username,
         })
-    return JsonResponse(data, safe=False)
+
+    return JsonResponse({
+        "count": paginator.count,
+        "total_pages": paginator.num_pages,
+        "current_page": page_obj.number,
+        "page_size": page_size,
+        "has_next": page_obj.has_next(),
+        "has_previous": page_obj.has_previous(),
+        "results": data,
+    })
 
 @jwt_required
 def idea_detail(request, pk):
@@ -113,6 +160,7 @@ def idea_detail(request, pk):
 
 @csrf_exempt
 @jwt_required
+@role_required(["Admin"])
 def update_idea(request, pk):
 
     if request.method != "PUT":
@@ -149,6 +197,20 @@ def update_idea(request, pk):
             idea.description
         )
         idea.save()
+        actor = User.objects.get(id=request.user_id)
+
+        event_type = EventType.objects.get(name="IDEA_UPDATED")
+        AuditLogger.log(
+            request=request,
+            user=actor,
+            event_type=event_type,
+            message=f"Idea '{idea.title}' was updated.",
+            entity_type="Idea",
+            entity_id=idea.id,
+            entity_name=idea.title,
+        )
+
+
         return JsonResponse({
             "message":
             "Idea updated successfully"
@@ -170,6 +232,7 @@ def update_idea(request, pk):
 
 @csrf_exempt
 @jwt_required
+@role_required(["Admin"])
 def delete_idea(request, pk):
     if request.method != "DELETE":
         return JsonResponse({
@@ -179,11 +242,17 @@ def delete_idea(request, pk):
 
     try:
         idea = Idea.objects.get(id=pk)
-        if str(idea.creator.id) != request.user_id:
-            return JsonResponse({
-                "error":
-                "Permission denied"
-            }, status=403)
+
+        current_user = User.objects.select_related("role").get(id=request.user_id)
+
+        is_creator = idea.creator.id == request.user_id
+        is_admin = current_user.role and current_user.role.name == "Admin"
+
+        if not (is_creator or is_admin):
+            return JsonResponse(
+                {"error": "Permission denied"},
+                status=403,
+            )
 
         if idea.status != "Draft":
             return JsonResponse({
@@ -191,6 +260,17 @@ def delete_idea(request, pk):
                 "Only Draft ideas can be deleted."
 
             }, status=400)
+
+        event_type = EventType.objects.get(name="IDEA_DELETED")
+        AuditLogger.log(
+            request=request,
+            user=User.objects.get(id=request.user_id),
+            event_type=event_type,
+            message=f"Idea '{idea.title}' was deleted",
+            entity_type="Idea",
+            entity_id=idea.id,
+            entity_name=idea.title,
+        )
 
         idea.delete()
         return JsonResponse({
@@ -225,6 +305,17 @@ def submit_idea(request, pk):
                 status=400,
             )
         submit_idea_service(idea)
+
+        event_type = EventType.objects.get(name="IDEA_SUBMITTED")
+        AuditLogger.log(
+            request=request,
+            user=idea.creator,
+            event_type=event_type,
+            message=f"Idea '{idea.title}' was submitted.",
+            entity_type="Idea",
+            entity_id=idea.id,
+            entity_name=idea.title,
+        )
         return JsonResponse({
             "message": "Idea submitted successfully",
             "status": idea.status,
@@ -246,6 +337,17 @@ def add_comment(request, pk):
         idea = Idea.objects.get(id=pk)
         user = User.objects.get(id=request.user_id)
         comment = add_comment_service(user, idea, text)
+
+        event_type = EventType.objects.get(name="IDEA_COMMENTED")
+        AuditLogger.log(
+            request=request,
+            user=user,
+            event_type=event_type,
+            message=f"Comment added to idea '{idea.title}'.",
+            entity_type="IdeaComment",
+            entity_id=comment.id,
+            entity_name=idea.title,
+        )
         return JsonResponse({
             "message": "Comment added",
             "comment_id": str(comment.id),
@@ -263,6 +365,17 @@ def like_idea(request, pk):
         idea = Idea.objects.get(id=pk)
         user = User.objects.get(id=request.user_id)
         like_idea_service(user, idea)
+
+        event_type = EventType.objects.get(name="LIKE_IDEA")
+        AuditLogger.log(
+            request=request,
+            user=user,
+            event_type=event_type,
+            message=f"{user.username} liked '{idea.title}'",
+            entity_type="Idea",
+            entity_id=idea.id,
+            entity_name=idea.title,
+        )
         return JsonResponse({
             "message": "Vote recorded",
             "likes": idea.likes,
@@ -282,6 +395,17 @@ def dislike_idea(request, pk):
         idea = Idea.objects.get(id=pk)
         user = User.objects.get(id=request.user_id)
         dislike_idea_service(user, idea)
+
+        event_type = EventType.objects.get(name="DISLIKE_IDEA")
+        AuditLogger.log(
+            request=request,
+            user=user,
+            event_type=event_type,
+            message=f"{user.username} disliked '{idea.title}'",
+            entity_type="Idea",
+            entity_id=idea.id,
+            entity_name=idea.title,
+        )
         return JsonResponse({
             "message": "Vote recorded",
             "dislikes": idea.dislikes,
@@ -295,7 +419,7 @@ def dislike_idea(request, pk):
 #PRODUCT MANAGER APPROVAL/REJECTION
 @csrf_exempt
 @jwt_required
-@role_required(["Product Manager"])
+@role_required(["Product Manager", "Admin"])
 def approve_idea(request, pk):
     if request.method != "POST":
         return JsonResponse({"error": "POST method required"}, status=405)
@@ -303,15 +427,31 @@ def approve_idea(request, pk):
     try:
         idea = Idea.objects.get(id=pk)
         data = json.loads(request.body)
+
+        print("REQUEST DATA:", data)
+        print("Priority:", data.get("priority"))
+        print("Due date:", data.get("due_date"))
+        print("Comment:", data.get("review_comment"))
         project = approve_idea_service(
             idea=idea,
-            priority=data["priority"],
-            due_date=data["due_date"],
-            review_comment=data.get("review_comment", ""),
+            priority=data.get("priority"),
+            due_date = data.get("due_date"),
+            review_comment = data.get("review_comment"),
             product_manager=User.objects.get(id=request.user_id),
         )
+
+        event_type = EventType.objects.get(name="PROJECT_CREATED")
+        AuditLogger.log(
+            request=request,
+            user=User.objects.get(id=request.user_id),
+            event_type=event_type,
+            message=f"Approved idea '{idea.title}' and created project '{project.project_name}'",
+            entity_type="Idea",
+            entity_id=idea.id,
+            entity_name=idea.title,
+        )
         return JsonResponse({
-            "message": "Idea approved successfully",
+            "message": "Idea approved and project created successfully.",
             "project_id": str(project.id),
         })
 
@@ -321,7 +461,7 @@ def approve_idea(request, pk):
 
 @csrf_exempt
 @jwt_required
-@role_required(["Product Manager"])
+@role_required(["Product Manager","Admin"])
 def reject_idea(request, pk):
     if request.method != "POST":
         return JsonResponse({"error": "POST method required"}, status=405)
@@ -333,6 +473,17 @@ def reject_idea(request, pk):
         reject_idea_service(
             idea,
             data.get("review_comment", "")
+        )
+
+        event_type = EventType.objects.get(name="IDEA_REJECTED")
+        AuditLogger.log(
+            request=request,
+            user=User.objects.get(id=request.user_id),
+            event_type=event_type,
+            message=f"Idea '{idea.title}' was rejected.",
+            entity_type="Idea",
+            entity_id=idea.id,
+            entity_name=idea.title,
         )
 
         return JsonResponse({
