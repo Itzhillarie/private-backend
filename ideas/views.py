@@ -8,6 +8,7 @@ from .services import create_idea
 from Transaction_Log_Base.services import AuditLogger
 from Transaction_Log_Base.models import EventType
 from django.core.paginator import Paginator
+from django.db.models import Count
 import json
 from .services import (
     submit_idea as submit_idea_service,
@@ -20,7 +21,7 @@ from .services import (
 
 @csrf_exempt
 @jwt_required
-@role_required(["Admin", "Product Manager"])
+@role_required(["Admin", "Product Manager", "Developer"])
 def create_new_idea(request):
     if request.method != "POST":
         return JsonResponse({"error": "POST method required"}, status=405)
@@ -88,7 +89,10 @@ def list_ideas(request):
     except ValueError:
         page_size = 10
 
-    ideas = Idea.objects.select_related("creator").order_by("-created_at")
+    ideas = (Idea.objects.select_related("creator")
+        .annotate(comments_count=Count("ideacomment"))
+        .order_by("-created_at")
+    )
 
     paginator = Paginator(ideas, page_size)
 
@@ -111,7 +115,9 @@ def list_ideas(request):
             "priority": idea.priority,
             "likes": idea.likes,
             "dislikes": idea.dislikes,
+            "comments": idea.comments_count,
             "creator": idea.creator.username,
+            "created_at": idea.created_at,
         })
 
     return JsonResponse({
@@ -292,37 +298,67 @@ def delete_idea(request, pk):
 @jwt_required
 def submit_idea(request, pk):
     if request.method != "POST":
-        return JsonResponse({"error": "POST method required"}, status=405)
+        return JsonResponse(
+            {"error": "POST method required"},
+            status=405
+        )
 
     try:
         idea = Idea.objects.get(id=pk)
-        if str(idea.creator_id) != request.user_id:
-            return JsonResponse({"error": "Permission denied"}, status=403)
 
+        # Rule 1: Only the creator can submit the idea
+        if idea.creator != request.user:
+            return JsonResponse(
+                {"error": "Only the creator can submit this idea."},
+                status=403
+            )
+
+        # Rule 2: Only Draft ideas can be submitted
         if idea.status != "Draft":
             return JsonResponse(
-                {"error": "Only Draft ideas can be submitted"},
-                status=400,
+                {"error": "Only Draft ideas can be submitted."},
+                status=400
             )
+
         submit_idea_service(idea)
 
         event_type = EventType.objects.get(name="IDEA_SUBMITTED")
+
         AuditLogger.log(
             request=request,
-            user=idea.creator,
+            user=request.user,
             event_type=event_type,
             message=f"Idea '{idea.title}' was submitted.",
             entity_type="Idea",
             entity_id=idea.id,
             entity_name=idea.title,
         )
-        return JsonResponse({
-            "message": "Idea submitted successfully",
-            "status": idea.status,
-        })
-    except Idea.DoesNotExist:
-        return JsonResponse({"error": "Idea not found"}, status=404)
 
+        return JsonResponse(
+            {
+                "message": "Idea submitted successfully.",
+                "status": idea.status,
+            },
+            status=200
+        )
+
+    except Idea.DoesNotExist:
+        return JsonResponse(
+            {"error": "Idea not found."},
+            status=404
+        )
+
+    except EventType.DoesNotExist:
+        return JsonResponse(
+            {"error": "Event type 'IDEA_SUBMITTED' not found."},
+            status=500
+        )
+
+    except Exception as e:
+        return JsonResponse(
+            {"error": str(e)},
+            status=500
+        )
 @csrf_exempt
 @jwt_required
 def add_comment(request, pk):
@@ -358,61 +394,145 @@ def add_comment(request, pk):
 
 @csrf_exempt
 @jwt_required
+@csrf_exempt
+@jwt_required
 def like_idea(request, pk):
+
     if request.method != "POST":
-        return JsonResponse({"error": "POST method required"}, status=405)
+        return JsonResponse(
+            {"error": "POST method required"},
+            status=405
+        )
+
     try:
+        # Get idea
         idea = Idea.objects.get(id=pk)
-        user = User.objects.get(id=request.user_id)
+
+        # Logged-in user
+        user = request.user
+
+        # Call service
         like_idea_service(user, idea)
 
-        event_type = EventType.objects.get(name="LIKE_IDEA")
-        AuditLogger.log(
-            request=request,
-            user=user,
-            event_type=event_type,
-            message=f"{user.username} liked '{idea.title}'",
-            entity_type="Idea",
-            entity_id=idea.id,
-            entity_name=idea.title,
-        )
-        return JsonResponse({
-            "message": "Vote recorded",
-            "likes": idea.likes,
-            "status": idea.status,
-        })
+        # Refresh updated values
+        idea.refresh_from_db()
 
-    except (Idea.DoesNotExist, User.DoesNotExist):
-        return JsonResponse({"error": "Resource not found"}, status=404)
+        # Audit log
+        try:
+            event_type = EventType.objects.get(name="LIKE_IDEA")
+
+            AuditLogger.log(
+                request=request,
+                user=user,
+                event_type=event_type,
+                message=f"{user.username} liked '{idea.title}'",
+                entity_type="Idea",
+                entity_id=idea.id,
+                entity_name=idea.title,
+            )
+
+        except EventType.DoesNotExist:
+            # Don't stop the request if the event type is missing
+            pass
+
+        return JsonResponse(
+            {
+                "message": "Idea liked successfully.",
+                "likes": idea.likes,
+                "status": idea.status,
+            },
+            status=200
+        )
+
+    except ValueError as e:
+        return JsonResponse(
+            {"error": str(e)},
+            status=400
+        )
+
+    except Idea.DoesNotExist:
+        return JsonResponse(
+            {"error": "Idea not found."},
+            status=404
+        )
+
+    except Exception as e:
+        return JsonResponse(
+            {"error": str(e)},
+            status=500
+        )
 
 
 @csrf_exempt
 @jwt_required
+@csrf_exempt
+@jwt_required
 def dislike_idea(request, pk):
+
     if request.method != "POST":
-        return JsonResponse({"error": "POST method required"}, status=405)
+        return JsonResponse(
+            {"error": "POST method required"},
+            status=405
+        )
+
     try:
+        # Get the idea
         idea = Idea.objects.get(id=pk)
-        user = User.objects.get(id=request.user_id)
+
+        # Logged-in user
+        user = request.user
+
+        # Call the service
         dislike_idea_service(user, idea)
 
-        event_type = EventType.objects.get(name="DISLIKE_IDEA")
-        AuditLogger.log(
-            request=request,
-            user=user,
-            event_type=event_type,
-            message=f"{user.username} disliked '{idea.title}'",
-            entity_type="Idea",
-            entity_id=idea.id,
-            entity_name=idea.title,
-        )
-        return JsonResponse({
-            "message": "Vote recorded",
-            "dislikes": idea.dislikes,
-        })
+        # Refresh the updated idea
+        idea.refresh_from_db()
 
-    except (Idea.DoesNotExist, User.DoesNotExist):
-        return JsonResponse({"error": "Resource not found"}, status=404)
+        # Audit log
+        try:
+            event_type = EventType.objects.get(name="DISLIKE_IDEA")
+
+            AuditLogger.log(
+                request=request,
+                user=user,
+                event_type=event_type,
+                message=f"{user.username} disliked '{idea.title}'",
+                entity_type="Idea",
+                entity_id=idea.id,
+                entity_name=idea.title,
+            )
+
+        except EventType.DoesNotExist:
+            # Continue even if the event type has not been created
+            pass
+
+        return JsonResponse(
+            {
+                "message": "Vote recorded successfully.",
+                "likes": idea.likes,
+                "dislikes": idea.dislikes,
+                "status": idea.status,
+            },
+            status=200
+        )
+
+    except ValueError as e:
+        return JsonResponse(
+            {"error": str(e)},
+            status=400
+        )
+
+    except Idea.DoesNotExist:
+        return JsonResponse(
+            {"error": "Idea not found."},
+            status=404
+        )
+
+    except Exception as e:
+        return JsonResponse(
+            {"error": str(e)},
+            status=500
+        )
 
 
 

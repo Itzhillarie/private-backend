@@ -209,7 +209,7 @@ def delete_project(request, pk):
         event_type = EventType.objects.get(name="DELETE_PROJECT")
         AuditLogger.log(
             request=request,
-            user=getattr(request, "user", None),  # or fetch the user from request.user_id
+            user=getattr(request, "user", None),
             event_type=event_type,
             message=f"Project '{project.project_name}' was deleted.",
             entity_type="Project",

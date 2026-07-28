@@ -6,17 +6,24 @@ def complete_task(task):
     update_project_progress(task.project_phase_id.project_id)
 
 def update_project_progress(project):
-    total = project.projectphase_set.count()
-    if total == 0:
-        project.progress = "0%"
+    total_tasks = 0
+    completed_tasks = 0
+
+    for phase in project.projectphase_set.all():
+        tasks = phase.task_set.all()
+
+        total_tasks += tasks.count()
+        completed_tasks += tasks.filter(
+            completed_at__isnull=False
+        ).count()
+
+    if total_tasks == 0:
+        project.progress = 0
     else:
-        completed = 0
-        for phase in project.projectphase_set.all():
-            if phase.task_set.exists() and all(
-                t.completed_at for t in phase.task_set.all()
-            ):
-                completed += 1
-        project.progress = f"{int(completed * 100 / total)}%"
+        project.progress = int(
+            (completed_tasks / total_tasks) * 100
+        )
+
     project.save()
 
 

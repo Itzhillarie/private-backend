@@ -44,19 +44,30 @@ def submit_idea(idea):
     return idea
 
 def add_comment(user, idea, comment):
+
+    if IdeaComment.objects.filter(
+        idea_id=idea,
+        user_id=user
+    ).exists():
+        raise ValueError("You have already commented on this idea.")
+
     idea_comment = IdeaComment.objects.create(
         idea_id=idea,
         user_id=user,
         comment=comment
     )
 
-    award_points(
-        user,
-        "COMMENT"
-    )
+    # Reward the creator, not the commenter
+    if idea.creator != user:
+        award_points(
+            idea.creator,
+            "COMMENT_RECEIVED"
+        )
+
     return idea_comment
 
 def like_idea(user, idea):
+
     vote, created = IdeaVote.objects.get_or_create(
         user_id=user,
         idea_id=idea,
@@ -64,30 +75,48 @@ def like_idea(user, idea):
             "vote_type": "Like"
         }
     )
-    if not created:
 
+    if created:
+        # First time voting - reward the creator
+        if idea.creator != user:
+            award_points(
+                idea.creator,
+                "IDEA_LIKED"
+            )
+
+    else:
+
+        # User already liked
+        if vote.vote_type == "Like":
+            raise ValueError(
+                "You have already liked this idea."
+            )
+
+        # Change Dislike -> Like
         vote.vote_type = "Like"
         vote.save()
 
-    award_points(
-        user,
-        "LIKE"
-    )
-
-    likes = IdeaVote.objects.filter(
+    # Update totals
+    idea.likes = IdeaVote.objects.filter(
         idea_id=idea,
         vote_type="Like"
     ).count()
 
-    idea.likes = likes
+    idea.dislikes = IdeaVote.objects.filter(
+        idea_id=idea,
+        vote_type="Dislike"
+    ).count()
 
-    if likes >= 5:
+    # Move to Product Manager Review after 5 likes
+    if idea.likes >= 5:
         idea.status = PM_REVIEW
 
     idea.save()
+
     return idea
 
 def dislike_idea(user, idea):
+
     vote, created = IdeaVote.objects.get_or_create(
         user_id=user,
         idea_id=idea,
@@ -98,17 +127,29 @@ def dislike_idea(user, idea):
 
     if not created:
 
+        if vote.vote_type == "Dislike":
+            raise ValueError(
+                "You have already disliked this idea."
+            )
+
+        # Change Like -> Dislike
         vote.vote_type = "Dislike"
         vote.save()
 
-    dislikes = IdeaVote.objects.filter(
+    idea.likes = IdeaVote.objects.filter(
+        idea_id=idea,
+        vote_type="Like"
+    ).count()
+
+    idea.dislikes = IdeaVote.objects.filter(
         idea_id=idea,
         vote_type="Dislike"
     ).count()
 
-    idea.dislikes = dislikes
     idea.save()
+
     return idea
+
 
 @transaction.atomic
 def approve_idea(

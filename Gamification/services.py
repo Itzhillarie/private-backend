@@ -5,58 +5,62 @@ from .models import PointRule, PointHistory, Badge, UserBadge
 
 @transaction.atomic
 def award_points(user, action):
+    """
+    Awards points to a user based on a PointRule.
+    Records the transaction and awards badges if thresholds are reached.
+    """
 
-    try:
-        rule = PointRule.objects.get(action=action)
-    except PointRule.DoesNotExist:
-        print(f"PointRule '{action}' not found.")
+    rule = PointRule.objects.filter(action=action).first()
+
+    if not rule:
         return 0
-    # Update user's total points
-    user.points += rule.points
-    user.save()
 
-    # Record the transaction
+    # Update user's points
+    user.points += rule.points
+    user.save(update_fields=["points"])
+
+    # Save history
     PointHistory.objects.create(
         user=user,
         action=rule.action,
         points=rule.points
     )
 
-    # Check for new badges
+    # Award badges if necessary
     check_badges(user)
 
     return rule.points
 
-#ensuring a badge is awarded only once
+
 def check_badges(user):
+    """
+    Award badges once when the user's points
+    reach the required threshold.
+    """
 
     badges = Badge.objects.all()
 
     for badge in badges:
-
         if user.points >= badge.threshold:
-
             UserBadge.objects.get_or_create(
                 user=user,
                 badge=badge
             )
 
-#this shows the leaderboard
-def get_leaderboard(limit=10):
 
+def get_leaderboard(limit=10):
     return User.objects.order_by("-points")[:limit]
 
-#showing users point history
-def get_point_history(user):
 
+def get_point_history(user):
     return PointHistory.objects.filter(
         user=user
     ).order_by("-created_at")
 
-#getting users badge
+
 def get_user_badges(user):
-
-    return UserBadge.objects.filter(user=user)
-
+    return UserBadge.objects.filter(
+        user=user
+    )
 
 

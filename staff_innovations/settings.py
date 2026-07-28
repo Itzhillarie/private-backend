@@ -54,7 +54,7 @@ INSTALLED_APPS = [
     'dashboard',
 
 ]
-CORS_ALLOWED_ORIGINS =[
+CORS_ALLOWED_ORIGINS  =[
     "http://localhost:3000",
     "https://vacant-grime-headrest.ngrok-free.dev",
 ]
